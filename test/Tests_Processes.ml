@@ -520,6 +520,91 @@ let test_process_stream_linewise () =
         Testing.check_string "every line comes back, upper-cased and in order"
           ~expected:(String.uppercase_ascii input) got))
 
+(* A stop that rests on no signal.  OCaml's handler for a signal only
+   records it, and one that arrives after the runtime last looked for
+   signals but before a wait begins is acted on once the wait ends: the
+   input process of a stopped section, waiting on its workers, which wait on
+   the output process, which waits on it, would never end.  The race is too
+   narrow to provoke at will, so the signal is made certain to be missed: f,
+   which runs in the input process, holds SIGTERM back there, and the
+   section must stop all the same.  And an output process killed outright,
+   with no stop at all,
+   must not leave the processes of its section running.  Each case runs in a
+   process of its own, leading a process group of its own, so that a section
+   that never ends fails the check and has its whole group killed rather than
+   holding the suite up *)
+
+let test_process_stream_chunkwise_stop_without_signal () =
+  Testing.section "Parallel streams stopped whatever happens to the signal" (fun () ->
+    (* What the case says, true or false, or nothing if it has not ended within the time given;
+       its group is killed either way, and whether anything of it was left running is the
+       second answer.  Every process the case forks holds the pipe it answers on, so that the
+       pipe reaches its end only once all of them have gone *)
+    let within seconds case =
+      let done_in, done_out = Unix.pipe () in
+      match Unix.fork () with
+      | 0 ->
+        Unix.close done_in;
+        ignore (Unix.setsid ());
+        let ok = try case () with _ -> false in
+        ignore (Unix.write_substring done_out (if ok then "y" else "n") 0 1);
+        Unix._exit 0
+      | pid ->
+        Unix.close done_out;
+        let answer =
+          match Unix.select [ done_in ] [] [] seconds with
+          | [], _, _ -> None
+          | _ ->
+            let b = Bytes.create 1 in
+            Some (Unix.read done_in b 0 1 = 1 && Bytes.get b 0 = 'y') in
+        Unix.close done_in;
+        (* A case that has not ended is killed first, whole, or it would be waited for for ever *)
+        if answer = None then
+          (try Unix.kill (- pid) Sys.sigkill with Unix.Unix_error _ -> ());
+        ignore (Unix.waitpid [] pid);
+        (* The group outlives its leader; what is left of it a moment later was left running *)
+        Unix.sleepf 0.5;
+        let left = try Unix.kill (- pid) 0; true with Unix.Unix_error _ -> false in
+        (try Unix.kill (- pid) Sys.sigkill with Unix.Unix_error _ -> ());
+        answer, left in
+    let prefix k = List.init k (fun i -> i + 1) in
+    (* The input process holds SIGTERM back as it reads the first item *)
+    let run threads =
+      let next = ref 0 and acc = ref [] in
+      Processes.Parallel.process_stream_chunkwise
+        (fun () ->
+          if !next = 0 then
+            ignore (Unix.sigprocmask Unix.SIG_BLOCK [ Sys.sigterm ]);
+          if !next >= 30 then raise End_of_file else (incr next; !next))
+        (fun x -> x)
+        (fun y -> List.accum acc y; if y = 3 then raise Processes.Parallel.Stop)
+        threads;
+      List.rev !acc in
+    List.iter
+      (fun threads ->
+        let answer, left = within 20. (fun () -> run threads = prefix 3) in
+        Testing.check_bool
+          (Printf.sprintf "on %d %s, the signal held back in the input process: the stop ends the \
+                           section, and leaves nothing running"
+             threads (String.pluralize_int "thread" threads))
+          ~expected:true (answer = Some true && not left))
+      [ 1; 4 ];
+    (* The output process kills itself as it takes the first result, its workers asleep for a
+       minute on items it will never take: the case answers nothing, and ends once the input
+       process and the workers have gone too *)
+    let answer, left =
+      within 20. (fun () ->
+        let next = ref 0 in
+        Processes.Parallel.process_stream_chunkwise
+          (fun () -> if !next >= 30 then raise End_of_file else (incr next; !next))
+          (fun x -> if x > 1 then Unix.sleepf 60.; x)
+          (fun _ -> Unix.kill (Unix.getpid ()) Sys.sigkill)
+          4;
+        true) in
+    Testing.check_bool
+      "an output process killed outright, with no stop, leaves no process of its section running"
+      ~expected:true (answer = Some false && not left))
+
 let run () =
   test_termination_status ();
   test_spawn ();
@@ -529,6 +614,7 @@ let run () =
   test_process_stream_chunkwise_failure ();
   test_process_stream_chunkwise_workers_gone ();
   test_process_stream_chunkwise_stop_hard ();
+  test_process_stream_chunkwise_stop_without_signal ();
   test_process_stream_chunkwise_signals ();
   test_process_stream_chunkwise_programs ();
   test_process_stream_linewise ()

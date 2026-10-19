@@ -246,7 +246,16 @@ module Parallel:
          hold a worker's pipe open, and the section, which ends once every worker's pipe has
          reached its end, would wait for it *)
       and w_2_o_pipes = Array.init threads (fun _ -> Unix.pipe ~cloexec:true ())
-      and o_2_w_pipes = Array.init threads (fun _ -> Unix.pipe ~cloexec:true ()) in
+      and o_2_w_pipes = Array.init threads (fun _ -> Unix.pipe ~cloexec:true ())
+      (* A STOP IS A PIPE REACHING ITS END, as well as a signal.  The output process closes its end
+         to stop the section, and the input process waits on the other one beside its workers'
+         pipes, which it sees at its end the moment it next waits, however long after.  A signal
+         alone can be lost: OCaml's handler for it only records it, to be run later, and one that
+         arrives after the runtime last looked for signals but before the wait begins interrupts
+         nothing, the wait going on for ever with the stop recorded and never acted on.  The pipe
+         reaches its end too when the output process goes without stopping the section -- killed,
+         say -- and the workers are not left running *)
+      and stop_pipe_in, stop_pipe_out = Unix.pipe ~cloexec:true () in
       (* A WAIT THAT A SIGNAL INTERRUPTS IS RESUMED, in every process of the section.  A caller
          with a handler of its own -- for SIGCHLD, say, or for SIGALRM from a timer -- would
          otherwise have the interruption raised out of the section, and the input process inherits
@@ -285,22 +294,31 @@ module Parallel:
       match Unix.fork () with
       | 0 -> (* Child *)
         (* I am the input process *)
+        Unix.close stop_pipe_out;
         let workers = ref [] in
         (* A SECTION STOPPED EARLY IS ENDED FROM HERE. The output process cannot reach the workers,
            which are children of this process, so it tells this process, and this process kills
-           and collects every worker it forked before going itself.  The signal comes in held
-           back, and is let through once every worker has been forked, so that none can be forked
-           after the handler has looked for them and be left running.  It is held back again
-           before the first worker is collected, so that the handler never signals a worker that
-           has been collected already, and whose pid may by then be another process's *)
-        let previous_handler =
-          Sys.signal Sys.sigterm
-            (Sys.Signal_handle
-              (fun _ ->
-                List.iter (fun pid -> try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ())
-                  !workers;
-                List.iter collect !workers;
-                Unix._exit 0)) in
+           and collects every worker it forked before going itself -- on the stop pipe reaching
+           its end, wherever this process waits, or on the signal, which also stops it in the
+           middle of reading what f reads.  The signal comes in held back, and is let through once
+           every worker has been forked, so that none can be forked after the handler has looked
+           for them and be left running.  It is held back again before the first worker is
+           collected, so that the handler never signals a worker that has been collected already,
+           and whose pid may by then be another process's *)
+        let stop () =
+          List.iter (fun pid -> try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ())
+            !workers;
+          List.iter collect !workers;
+          Unix._exit 0 in
+        let previous_handler = Sys.signal Sys.sigterm (Sys.Signal_handle (fun _ -> stop ()))
+        (* Whether the output process has stopped the section, among the pipes a wait found
+           ready: if it has, the signal is held back for good, so that the handler cannot run in
+           the middle of the stop, and the section is stopped *)
+        and stop_if_asked ready =
+          if List.mem stop_pipe_in ready then begin
+            ignore (Unix.sigprocmask Unix.SIG_BLOCK [ Sys.sigterm ]);
+            stop ()
+          end in
         (* NOTHING THIS PROCESS MEETS IS LET OUT OF IT: an exception let through would carry it out
            of the section and on into the caller's code, running it a second time.  A worker that
            cannot be forked, a worker gone, which leaves its pipe at its end, or a reader raising
@@ -326,6 +344,7 @@ module Parallel:
                 Sys.set_signal Sys.sigpipe previous_sigpipe;
                 ignore (Unix.sigprocmask Unix.SIG_SETMASK caller_mask);
                 (* I only keep my own pipes open *)
+                Unix.close stop_pipe_in;
                 let i_2_w_pipe_in, w_2_i_pipe_out, o_2_w_pipe_in, w_2_o_pipe_out =
                   let i_2_w_pipe_in = ref Unix.stdin and w_2_i_pipe_out = ref Unix.stdout
                   and o_2_w_pipe_in = ref Unix.stdin and w_2_o_pipe_out = ref Unix.stdout in
@@ -442,7 +461,8 @@ module Parallel:
              (3) post the chunk to the correspondng pipe. The worker will consume it *)
           let chunk_id = ref 0 and off = ref 0 in
           while !off < threads do
-            let ready = select_readable w_2_i_pipes_for_select in
+            let ready = select_readable (stop_pipe_in :: w_2_i_pipes_for_select) in
+            stop_if_asked ready;
             List.iter
               (fun ready ->
                 let w_id = Hashtbl.find w_2_i_dict ready in
@@ -469,7 +489,8 @@ module Parallel:
              only be read at its end, which it reaches when the worker has gone *)
           let running = ref w_2_i_pipes_for_select in
           while !running <> [] do
-            let ready = select_readable !running in
+            let ready = select_readable (stop_pipe_in :: !running) in
+            stop_if_asked ready;
             List.iter
               (fun ready ->
                 match input_byte w_2_i.(Hashtbl.find w_2_i_dict ready) with
@@ -496,6 +517,7 @@ module Parallel:
         List.iter collect !workers;
         Unix._exit 0 (* Do not flush buffers or do anything else *)
       | input_pid -> (* I am the output process *)
+        Unix.close stop_pipe_in;
         close_pipes_in o_2_w_pipes;
         close_pipes_out w_2_o_pipes;
         let w_2_o_pipes_for_select, w_2_o_dict = get_stuff_for_select w_2_o_pipes
@@ -609,10 +631,11 @@ module Parallel:
            table with them.  A wait a signal interrupts is resumed, as it must be before a
            stopped section's pipes are closed *)
         if stopped then begin
-          (* The input process kills and collects its workers, and then goes.
+          (* The input process kills and collects its workers, and then goes, told by the stop
+             pipe reaching its end and by the signal.
              THE PIPES STAY OPEN UNTIL IT HAS GONE: a worker waiting on one that closed would read
-             the end of its input, and the exception would carry it out of its loop and on into
-             the caller's code, running it a second time *)
+             the end of its input, and would go on its own, saying so *)
+          Unix.close stop_pipe_out;
           (try Unix.kill input_pid Sys.sigterm with Unix.Unix_error _ -> ());
           collect input_pid;
           close_channels ();
@@ -634,6 +657,9 @@ module Parallel:
           done;
           close_channels ();
           collect input_pid;
+          (* Only now, the input process having gone: before, it would have taken the end of the
+             pipe for a stop *)
+          Unix.close stop_pipe_out;
           Sys.set_signal Sys.sigpipe previous_sigpipe
         end
       | exception e ->
@@ -641,6 +667,7 @@ module Parallel:
         ignore (Unix.sigprocmask Unix.SIG_SETMASK caller_mask);
         close_pipes w_2_o_pipes;
         close_pipes o_2_w_pipes;
+        close_pipe (stop_pipe_in, stop_pipe_out);
         Sys.set_signal Sys.sigpipe previous_sigpipe;
         raise e
     let process_stream_linewise ?(buffered_chunks_per_thread = 10)
