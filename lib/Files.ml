@@ -871,6 +871,24 @@ module Reads:
             FASTQ.Iterator.delete it2
           | ItTabular it ->
             Tabular.Iterator.delete it
+        (* The pair an interleaved file holds next: its first end into this iterator's own
+           buffer and its second left in the one underneath, which is the state get_se_pe
+           below reads.  Reaching that state takes two steps from wherever the file stands,
+           so the making of such an iterator and every increment of it both come through
+           here; before, the making left the buffer empty, which is what is_empty tests, so
+           every interleaved file read as though it held nothing.  The buffer is emptied
+           first, since a file that has ended must leave it so *)
+        let interleaved_advance read it =
+          read := Base.Read.empty;
+          FASTQ.Iterator.incr it;
+          if not (FASTQ.Iterator.is_empty it) then begin
+            FASTQ.Iterator.get_and_incr it (fun (_, _, r) -> read := r);
+            if FASTQ.Iterator.is_empty it then begin
+              let path, lines = FASTQ.Iterator.info it in
+              Exception.raise_malformed __FUNCTION__ lines "FASTQ" path
+                ~comment:"interleaved file ends on an end without its mate"
+            end
+          end
         let create ?(compression = true) (linter, t) =
           match t with
           | FASTA path ->
@@ -881,8 +899,10 @@ module Reads:
             ItPairedEndFASTQ (FASTQ.Iterator.create ~compression (linter, path1),
                               FASTQ.Iterator.create ~compression (linter, path2))
           | InterleavedFASTQ path ->
-            ItInterleavedFASTQ (ref Base.Read.empty,
-                                FASTQ.Iterator.create ~compression (linter, path))
+            let read = ref Base.Read.empty
+            and it = FASTQ.Iterator.create ~compression (linter, path) in
+            interleaved_advance read it;
+            ItInterleavedFASTQ (read, it)
           | Tabular path ->
             ItTabular (Tabular.Iterator.create ~compression (linter, path))
         let incr = function
@@ -897,8 +917,7 @@ module Reads:
               Exception.raise_malformed __FUNCTION__ lines "FASTQ" path
                 ~comment:"files have a different length"
           | ItInterleavedFASTQ (read, it) ->
-            FASTQ.Iterator.get_and_incr it (fun (_, _, r) -> read := r);
-            FASTQ.Iterator.incr it
+            interleaved_advance read it
           | ItTabular it ->
             Tabular.Iterator.incr it
           [@@inline]
