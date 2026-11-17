@@ -48,5 +48,6 @@ let () =
   Tests_Consensus.run ();
   Tests_Processes.run ();
   Tests_Mpileup.run ();
+  Tests_Alignment.run ();
   Testing.summary ()
 
