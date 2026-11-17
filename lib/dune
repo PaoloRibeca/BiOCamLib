@@ -36,6 +36,15 @@
  ; warned about in every build of every tool.
  (foreign_stubs (language c) (names myers myers_ocaml)
   (flags (:standard -fomit-frame-pointer -Wno-unknown-pragmas)))
+ ; edlib is C++, and so every tool that links this library links the C++ runtime as
+ ; well: statically where the linker is GNU's, which is what a binary linked statically
+ ; with musl needs and what any other can do, and as the system has it on macOS, whose
+ ; linker knows neither the syntax nor a static one.  Which it is to be is written by
+ ; the two rules below
+ (foreign_stubs (language cxx) (names edlib)
+  (flags (:standard -std=c++14 -fno-exceptions -fno-rtti)))
+ (foreign_stubs (language c) (names edlib_stubs))
+ (c_library_flags (:include cxx_runtime.sexp))
  (private_modules
    Annotations_Base
    Annotations_Common
@@ -51,3 +60,13 @@
    Trees_Base
    Trees_Lex
    Trees_Parse))
+
+(rule
+ (targets cxx_runtime.sexp)
+ (enabled_if (= %{system} macosx))
+ (action (write-file %{targets} "(-lc++)")))
+
+(rule
+ (targets cxx_runtime.sexp)
+ (enabled_if (<> %{system} macosx))
+ (action (write-file %{targets} "(-l:libstdc++.a)")))

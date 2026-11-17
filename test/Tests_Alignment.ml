@@ -4,12 +4,16 @@
     This file is part of BiOCamLib, the OCaml foundations upon which
     a number of the bioinformatics tools I developed are built.
 
-    Tests_Alignment.ml exercises the routines of Alignment, which so
-    far are the binding to Myers' bit-parallel algorithm: a pattern
+    Tests_Alignment.ml exercises the routines of Alignment.  Of the
+    binding to Myers' bit-parallel algorithm it asks that a pattern
     planted in a text with a known number of
     edits must be found at that distance and where it ends, a
     bound must be kept, and the queries given packed two bits a base
-    must answer as the same queries given as strings do.
+    must answer as the same queries given as strings do.  Of the
+    binding to edlib it asks the same in each of its three modes, that
+    the places it reports bound a stretch at the distance it reports,
+    and that a path it gives spells out an alignment of that cost.
+    Both are held to the table of the textbook, and to each other.
 
     This program was designed and developed by the author(s),
     with the assistance of the following AI tool(s):
@@ -34,6 +38,8 @@
 open BiOCamLib
 
 module Myers = Alignment.Myers
+
+module Edlib = Alignment.Edlib
 
 (* A sequence that is the same at every run, from a generator of its own *)
 let random =
@@ -250,11 +256,166 @@ let test_threads () =
        Array.for_all Fun.id
          (Array.mapi (fun i d -> (d, positions.(i)) = by_table pattern texts.(i)) distances)))
 
+(* The table again, with its ends free or not: a query against the whole of a target,
+   against a prefix of it, or against a stretch within it.  What comes back is the
+   distance and the last base of the target the alignment takes, the first such where
+   several tie, and -1 where it takes none *)
+let table ~free_start ~free_end query target =
+  let m = String.length query and n = String.length target in
+  let previous = Array.init (m + 1) Fun.id and current = Array.make (m + 1) 0 in
+  let best = ref m and where = ref (-1) in
+  for j = 1 to n do
+    current.(0) <- (if free_start then 0 else j);
+    for i = 1 to m do
+      current.(i) <-
+        min
+          (min (previous.(i) + 1) (current.(i - 1) + 1))
+          (previous.(i - 1) + if query.[i - 1] = target.[j - 1] then 0 else 1)
+    done;
+    if current.(m) < !best then begin
+      best := current.(m);
+      where := j - 1
+    end;
+    Array.blit current 0 previous 0 (m + 1)
+  done;
+  if free_end then !best, !where else previous.(m), n - 1
+
+(* A query and a target it was planted in, as for Myers above but with fewer edits, so
+   that no alignment is as cheap as leaving the target out *)
+let planted case =
+  let m = 5 + (case * 37 mod 295) in
+  let query = random m in
+  let edits = case * 53 mod ((m / 4) + 1) in
+  let changed = substituted query (List.init edits (fun i -> i * m / (max 1 edits))) in
+  let middle =
+    match case mod 3 with
+    | 0 -> String.sub changed 0 (m / 2) ^ String.sub changed ((m / 2) + 1) (m - (m / 2) - 1)
+    | 1 -> String.sub changed 0 (m / 2) ^ "T" ^ String.sub changed (m / 2) (m - (m / 2))
+    | _ -> changed in
+  query, random (case mod 50) ^ middle ^ random ((case mod 31) + 1)
+
+let test_edlib_against_the_table () =
+  Testing.section "edlib against the table of the textbook" (fun () ->
+    List.iter
+      (fun (name, mode, free_start, free_end) ->
+        let wrong = ref 0 and refused = ref 0 and unrefused = ref 0 in
+        for case = 0 to 119 do
+          let query, target = planted case in
+          let distance, where = table ~free_start ~free_end query target in
+          (* A bound that no alignment exceeds, the whole of a long target being
+             further from a short query than the query is long *)
+          (match
+             Edlib.align ~k:(String.length query + String.length target) ~mode
+               ~task:Edlib.Distance query target
+           with
+           | Some r when r.Edlib.distance = distance && r.Edlib.last = where -> ()
+           | _ -> incr wrong);
+          (match Edlib.align ~k:distance ~mode ~task:Edlib.Distance query target with
+           | Some r when r.Edlib.distance = distance -> ()
+           | _ -> incr refused);
+          if distance > 0 then
+            match Edlib.align ~k:(distance - 1) ~mode ~task:Edlib.Distance query target with
+            | None -> ()
+            | Some _ -> incr unrefused
+        done;
+        Testing.check_int (name ^ ": no case is answered otherwise") ~expected:0 !wrong;
+        Testing.check_int (name ^ ": nor refused at a bound of its distance") ~expected:0 !refused;
+        Testing.check_int (name ^ ": and none is found a bound short of it") ~expected:0
+          !unrefused)
+      [ "the whole of the target", Edlib.Global, false, false;
+        "a prefix of the target", Edlib.Prefix, false, true;
+        "a stretch within the target", Edlib.Infix, true, true ];
+    let apart = ref 0 in
+    for case = 0 to 119 do
+      let query, target = planted case in
+      match
+        Edlib.align ~k:(String.length query) ~mode:Edlib.Infix ~task:Edlib.Distance query target,
+        Myers.distance query [| target |]
+      with
+      | Some r, ([| d |], [| p |]) when r.Edlib.distance = d && r.Edlib.last = p -> ()
+      | _ -> incr apart
+    done;
+    Testing.check_int "edlib and Myers answer alike within a target" ~expected:0 !apart)
+
+(* The places an alignment within a target begins and ends at bound a stretch of it,
+   and the query is as far from that stretch as from the target *)
+let test_edlib_places () =
+  Testing.section "The places edlib reports" (fun () ->
+    let loose = ref 0 in
+    for case = 0 to 119 do
+      let query, target = planted case in
+      match
+        Edlib.align ~k:(String.length query) ~mode:Edlib.Infix ~task:Edlib.Locations query target
+      with
+      | Some r when r.Edlib.first >= 0 && r.Edlib.first <= r.Edlib.last ->
+        let stretch =
+          String.sub target r.Edlib.first (r.Edlib.last - r.Edlib.first + 1) in
+        if fst (table ~free_start:false ~free_end:false query stretch) <> r.Edlib.distance then
+          incr loose
+      | _ -> incr loose
+    done;
+    Testing.check_int "bound a stretch at the distance reported" ~expected:0 !loose;
+    let query = random 40 and target = random 30 ^ random 40 ^ random 30 in
+    Testing.check_bool "a window of the target answers as that window cut out does"
+      ~expected:true
+      (Edlib.align ~target_from:20 ~target_length:60 ~k:40 ~mode:Edlib.Infix
+         ~task:Edlib.Distance query target
+       = Edlib.align ~k:40 ~mode:Edlib.Infix ~task:Edlib.Distance query
+           (String.sub target 20 60));
+    Testing.check_bool "and a window of the query likewise"
+      ~expected:true
+      (Edlib.align ~query_from:5 ~query_length:30 ~k:40 ~mode:Edlib.Global
+         ~task:Edlib.Distance query target
+       = Edlib.align ~k:40 ~mode:Edlib.Global ~task:Edlib.Distance (String.sub query 5 30)
+           target);
+    Testing.check_bool "an empty query is answered nothing"
+      ~expected:true
+      (Edlib.align ~k:5 ~mode:Edlib.Global ~task:Edlib.Distance "" target = None);
+    Testing.check_raises "a window past the end of its string is refused"
+      (fun () ->
+        Edlib.align ~target_from:90 ~target_length:20 ~k:5 ~mode:Edlib.Global
+          ~task:Edlib.Distance query target);
+    Testing.check_raises "and so is a bound below nought"
+      (fun () -> Edlib.align ~k:(-1) ~mode:Edlib.Global ~task:Edlib.Distance query target))
+
+(* A path is a byte an operation: 0 where the bases match, 1 for a base of the query
+   the target lacks, 2 for a base of the target the query lacks, 3 where they differ *)
+let test_edlib_paths () =
+  Testing.section "The alignments edlib spells out" (fun () ->
+    let spells query length distance ops =
+      let count codes =
+        String.fold_left (fun n c -> if List.mem (Char.code c) codes then n + 1 else n) 0 ops in
+      count [ 0; 1; 3 ] = String.length query && count [ 0; 2; 3 ] = length
+      && count [ 1; 2; 3 ] = distance in
+    let wrong = ref 0 and within = ref 0 in
+    for case = 0 to 119 do
+      let query, target = planted case in
+      (match Edlib.global_path ~k:(String.length query + String.length target) query target with
+       | Some (d, ops)
+         when d = fst (table ~free_start:false ~free_end:false query target)
+              && spells query (String.length target) d ops -> ()
+       | _ -> incr wrong);
+      match Edlib.infix_path ~k:(String.length query) query target with
+      | Some (d, first, last, ops)
+        when d = fst (table ~free_start:true ~free_end:true query target)
+             && spells query (last - first + 1) d ops -> ()
+      | _ -> incr within
+    done;
+    Testing.check_int "a path between two whole strings costs what the table says" ~expected:0
+      !wrong;
+    Testing.check_int "and so does one within a target, over the stretch it names" ~expected:0
+      !within;
+    Testing.check_bool "nothing within the bound is no path"
+      ~expected:true (Edlib.global_path ~k:3 (random 50) (random 50) = None))
+
 let run () =
   test_strings ();
   test_strata ();
   test_long ();
   test_against_the_table ();
   test_packed ();
-  test_threads ()
+  test_threads ();
+  test_edlib_against_the_table ();
+  test_edlib_places ();
+  test_edlib_paths ()
 
