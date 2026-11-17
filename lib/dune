@@ -32,8 +32,10 @@
  (name BiOCamLib)
  ; myers.c runs on one thread unless whatever builds the library compiles C with
  ; -fopenmp and links an OpenMP runtime, which NINJA does and nothing else needs to.
+ ; Compiled without it, its OpenMP directives are unknown pragmas, and are not to be
+ ; warned about in every build of every tool.
  (foreign_stubs (language c) (names myers myers_ocaml)
-  (flags (:standard -fomit-frame-pointer)))
+  (flags (:standard -fomit-frame-pointer -Wno-unknown-pragmas)))
  (private_modules
    Annotations_Base
    Annotations_Common
