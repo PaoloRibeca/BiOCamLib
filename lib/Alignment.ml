@@ -41,8 +41,7 @@ module Myers =
        A distance of -1 means infinite, i.e. that no match has been found, and the
         position beside it is then not one to read.
        Defaults for maximum distance and maximum additional strata are also -1, which
-        the routine takes as 63: that is the largest distance it reckons with, and no
-        larger one may be asked for.
+        is no bound at all: a distance is never larger than the pattern is long.
        The queries are taken as a pile: one is answered only if its distance is among
         the best that any of them reached, as many further strata as asked for.
        The routine runs on one thread unless the library is compiled with OpenMP *)

@@ -395,6 +395,9 @@ GT_INLINE bool gt_bpm_get_distance_bounded(
   const uint64_t word_length = sizeof(uint64_t)*8;
   const uint64_t top = num_words-1;
   uint64_t top_level = (max_distance>0) ? (max_distance+(word_length-1))/word_length : 1;
+  // A bound wider than the pattern is long asks for more blocks than the pattern has, and
+  // those lie past the end of its vectors: the pattern's own are all there is to work on
+  if (top_level>num_words) top_level = num_words;
   uint64_t min_score = UINT64_MAX, min_score_position = UINT64_MAX;
   // Reset score,P,M
   uint64_t i;
@@ -559,8 +562,14 @@ void gt_bpm_get_distances_bounded(
 #ifdef _OPENMP
   omp_set_num_threads(num_sequences>=MINIMUM_NUM_SEQUENCES?num_threads:1);
 #endif
-  const uint64_t max_distance=(_max_distance==-1?63:_max_distance);
-  const uint64_t max_additional_strata=(_max_additional_strata==-1?63:_max_additional_strata);
+  // No distance is larger than the pattern is long, which is therefore what no bound means
+  // and the most that a bound can ask for; and every stratum is as many as there are distances
+  const uint64_t pattern_length=strlen(pattern);
+  const uint64_t max_distance=
+    (_max_distance==(uint64_t)-1||_max_distance>pattern_length)?pattern_length:_max_distance;
+  const uint64_t max_additional_strata=
+    (_max_additional_strata==(uint64_t)-1||_max_additional_strata>max_distance)?
+      max_distance:_max_additional_strata;
   // Allocate and compile pattern
   gt_bpm_pattern **patterns=calloc(num_threads, sizeof(gt_bpm_pattern*));
 #pragma omp parallel for default(none) shared(num_threads, patterns, pattern)
@@ -568,10 +577,8 @@ void gt_bpm_get_distances_bounded(
     patterns[t]=gt_bpm_pattern_new();
     gt_bpm_pattern_compile(patterns[t],pattern);
   }
-  int hits[64]={
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-  }; // We consider distances from 0 to 63
+  // Which distances have been met so far, from 0 to the largest that may be
+  int* const hits=calloc(max_distance+2,sizeof(int));
   // Compute distances
   size_t sequences_per_thread=1+(num_sequences-1)/num_threads;
 #pragma omp parallel for default(none) shared(num_threads, sequences_per_thread, num_sequences, patterns, sequences, max_distance, max_additional_strata, hits, distances, positions)
@@ -590,7 +597,7 @@ void gt_bpm_get_distances_bounded(
       gt_bpm_get_distance_bounded(patterns[t],sequences[sequence_i],1+i,
                                   distances+sequence_i,positions+sequence_i);
       const int64_t distance=distances[sequence_i];
-      if (distance>-1&&distance<64&&hits[distance]==0)
+      if (distance>-1&&(uint64_t)distance<=max_distance&&hits[distance]==0)
         hits[distance]=1;
     }
   }
@@ -612,6 +619,7 @@ void gt_bpm_get_distances_bounded(
     gt_bpm_pattern_delete(patterns[t]);
   }
   free(patterns);
+  free(hits);
   return;
 }
 

@@ -93,13 +93,14 @@ let test_strings () =
       (show
          (Myers.distance ~max_distance:5 pattern
             [| text; pattern; substituted pattern [ 3 ] |]));
-    (* Without a bound the routine looks up to a distance of 63, and to do so it
-       reckons with more words than a pattern this short has, after which it reports
-       nothing at all: any pattern of 64 bases or fewer is lost this way *)
-    Testing.check_string
-      ~known_bug:"a pattern of one word is never found when no bound is given"
-      "an exact occurrence of a short pattern is found without a bound"
-      ~expected:"0@24" (show (Myers.distance pattern [| text |])))
+    (* A bound wider than the pattern is long, or none at all, once had the routine
+       work on more words than a pattern this short has, past the end of what it holds *)
+    Testing.check_string "an exact occurrence of a short pattern is found without a bound"
+      ~expected:"0@24" (show (Myers.distance pattern [| text |]));
+    Testing.check_string "and with a bound several times its length"
+      ~expected:"0@24 1@24"
+      (show (Myers.distance ~max_distance:100 pattern [| text |])
+       ^ " " ^ show (Myers.distance ~max_distance:100 (substituted pattern [ 7 ]) [| text |])))
 
 (* The queries are taken as a pile: a query is answered only if its distance is
    among the best few that any of them reached, as many more as asked for *)
@@ -135,6 +136,68 @@ let test_long () =
     Testing.check_string "which a bound of nine refuses"
       ~expected:"-1"
       (distances (Myers.distance ~max_distance:9 (substituted pattern places) [| text |])))
+
+(* The least number of edits at which a pattern occurs in a text and the first place
+   such an occurrence ends, by the table every textbook has: a row a base of the
+   text, a column a base of the pattern, and nothing clever *)
+let by_table pattern text =
+  let m = String.length pattern and n = String.length text in
+  let previous = Array.init (m + 1) Fun.id and current = Array.make (m + 1) 0 in
+  let best = ref max_int and where = ref (-1) in
+  for j = 1 to n do
+    current.(0) <- 0;
+    for i = 1 to m do
+      current.(i) <-
+        min
+          (min (previous.(i) + 1) (current.(i - 1) + 1))
+          (previous.(i - 1) + if pattern.[i - 1] = text.[j - 1] then 0 else 1)
+    done;
+    if current.(m) < !best then begin
+      best := current.(m);
+      where := j - 1
+    end;
+    Array.blit current 0 previous 0 (m + 1)
+  done;
+  !best, !where
+
+(* Patterns of five bases to four hundred, each planted in a text with up to half its
+   bases changed and sometimes a base dropped or added, so that the distances run
+   from nought to well past what one machine word counts *)
+let test_against_the_table () =
+  Testing.section "Against the table of the textbook" (fun () ->
+    let wrong = ref 0 and refused = ref 0 and unrefused = ref 0 and furthest = ref 0
+    and shortest = ref max_int in
+    for case = 0 to 199 do
+      let m = 5 + (case * 37 mod 395) in
+      let pattern = random m in
+      let edits = case * 53 mod ((m / 2) + 1) in
+      let changed =
+        substituted pattern (List.init edits (fun i -> i * m / (max 1 edits))) in
+      let planted =
+        match case mod 3 with
+        | 0 -> String.sub changed 0 (m / 2) ^ String.sub changed ((m / 2) + 1) (m - (m / 2) - 1)
+        | 1 -> String.sub changed 0 (m / 2) ^ "T" ^ String.sub changed (m / 2) (m - (m / 2))
+        | _ -> changed in
+      let text = random (case mod 50) ^ planted ^ random ((case mod 31) + 1) in
+      let distance, where = by_table pattern text in
+      furthest := max !furthest distance;
+      if distance = 0 then shortest := min !shortest m;
+      (match Myers.distance pattern [| text |] with
+       | [| d |], [| p |] when d = distance && p = where -> ()
+       | _ -> incr wrong);
+      (match Myers.distance ~max_distance:distance pattern [| text |] with
+       | [| d |], [| p |] when d = distance && p = where -> ()
+       | _ -> incr refused);
+      if distance > 0 then
+        match Myers.distance ~max_distance:(distance - 1) pattern [| text |] with
+        | [| -1 |], _ -> ()
+        | _ -> incr unrefused
+    done;
+    Testing.check_int "no case is answered otherwise without a bound" ~expected:0 !wrong;
+    Testing.check_int "nor with a bound of exactly its distance" ~expected:0 !refused;
+    Testing.check_int "and none is found with a bound one short of it" ~expected:0 !unrefused;
+    Testing.check_bool "the cases reach distances that one word does not count"
+      ~expected:true (!furthest > 100))
 
 (* The queries as spans into bases packed two bits each, the base at place p in
    the byte p / 4 and two bits further up for each place within it *)
@@ -181,18 +244,17 @@ let test_threads () =
       ~expected:true
       (Myers.distance ~max_distance:5 ~threads:1 pattern texts
        = Myers.distance ~max_distance:5 ~threads:4 pattern texts);
-    Testing.check_bool "and the right ones"
+    Testing.check_bool "and the ones the table gives"
       ~expected:true
       (let distances, positions = Myers.distance ~max_distance:5 pattern texts in
        Array.for_all Fun.id
-         (Array.mapi
-            (fun i d -> d = (if i mod 3 = 0 then 1 else 0) && positions.(i) = 69 + (i mod 7))
-            distances)))
+         (Array.mapi (fun i d -> (d, positions.(i)) = by_table pattern texts.(i)) distances)))
 
 let run () =
   test_strings ();
   test_strata ();
   test_long ();
+  test_against_the_table ();
   test_packed ();
   test_threads ()
 
